@@ -1,0 +1,135 @@
+"""
+EG2132 NACA 0020 aerofoil: Cp, Cl, Re and their uncertainty
+-----------------------------------------------------------
+using manometer readings from lab collected:
+  (1) linearised error propagation:  sigma_f^2 = sum_i (df/dh_i)^2 * sigma_h^2
+  (2) Monte Carlo check: perturb every manometer height with N(0, sigma_h)
+      and take the standard deviation of the result.
+
+Requires only numpy (matplotlib is optional, for the plot at the end).
+Run:  python aerofoil_uncertainty.py
+"""
+import numpy as np
+
+# ---------------------------------------------------------------- constants
+RHO_LIQ, G = 786.0, 9.81          # isopropanol density (kg/m^3), g (m/s^2)
+RHO_AIR, NU = 1.225, 1.51e-5      # air density (kg/m^3), kinematic viscosity (m^2/s)
+CHORD = 0.063                     # m
+SIGMA_H = 1.0                     # mm, 1 standard uncertainty on every height reading
+N_MC = 20_000                     # Monte Carlo draws
+
+# tapping positions (mm from leading edge); odd taps = lower, even taps = upper
+x_up = np.array([2.0, 7.5, 14.5, 26.0, 38.0, 50.0])      # taps 2,4,6,8,10,12
+x_lo = np.array([1.0, 4.5, 11.0, 20.0, 32.1, 44.0])      # taps 1,3,5,7,9,11
+eta_up, eta_lo = x_up / 63.0, x_lo / 63.0
+
+# ---------------------------------------------------------------- raw data
+# name: (alpha_deg, h13 [p_atm], h14 settling chamber [p0], h14 contraction [pc],
+#        upper taps h2,h4,h6,h8,h10,h12, lower taps h1,h3,h5,h7,h9,h11)   all in mm
+DATA = {
+    "alpha 0":    (0.0,   160, 184, 165, [158,144,145,150,152,156], [166,148,144,145,150,151]),
+    "alpha 2.5":  (2.5,   160, 184, 164, [146,136,140,146,149,158], [172,154,148,148,150,152]),
+    "alpha 5":    (5.0,   160, 186, 164, [135,130,138,144,145,158], [182,164,156,155,156,157]),
+    "alpha 7.5":  (7.5,   162, 186, 166, [120,122,132,144,152,158], [188,172,146,160,159,160]),
+    "alpha 10":   (10.0,  163, 188, 168, [106,118,126,146,154,160], [140,178,168,164,162,162]),
+    "alpha 12.5": (12.5,  164, 189, 169, [ 99,114,125,146,154,160], [190,182,172,167,164,162]),
+    "alpha 15":   (15.0,  163, 190, 170, [ 93,110,135,147,155,160], [191,185,175,170,165,162]),
+    "alpha 17.5": (17.5,  163, 190, 171, [ 94,108,137,148,154,155], [190,186,177,170,165,162]),
+    "alpha 18":   (18.0,  162, 189, 170, [ 98,110,138,149,153,155], [188,185,177,170,165,162]),
+    "alpha 19":   (19.0,  155, 184, 166, [142,135,137,141,144,146], [185,177,169,164,158,152]),
+    "alpha 20":   (20.0,  153, 183, 166, [133,135,136,139,141,143], [186,180,170,162,158,153]),
+    "alpha 22.5": (22.5,  148, 184, 166, [140,138,140,140,140,140], [185,178,170,162,156,152]),
+    "speed 1":    (5.0,   154, 156, 154, [151,145,152,153,153,154], [156,154,153,153,152,151]),
+    "speed 2":    (5.0,   155, 162, 156, [146,144,148,150,151,154], [163,157,154,154,155,155]),
+    "speed 3":    (5.0,   168, 204, 172, [120,116,124,136,152,161], [200,172,159,156,158,160]),
+    "speed 4":    (5.0,   175, 235, 183, [103, 98,114,129,152,166], [227,182,162,158,160,165]),
+    "speed 5":    (5.0,   180, 255, 189, [ 88, 81,101,123,153,171], [246,190,165,160,164,170]),
+}
+
+
+def trapezoid(y, x):
+    return (np.trapezoid if hasattr(np, "trapezoid") else np.trapz)(y, x)
+
+
+# ---------------------------------------------------------------- reduction
+def reduce_run(alpha_deg, h):
+    """h = array of 15 heights in mm: [h13, h14(p0), h14(pc), 6 upper, 6 lower].
+    Returns Cl, Re (and Cp arrays, q) for this set of heights."""
+    h = np.asarray(h, float)
+    p = RHO_LIQ * G * h / 1000.0                       # Pa, gauge pressure p = rho g h
+    p_atm, p0, pc = p[0], p[1], p[2]
+    p_inf = pc - (85.0 / 135.0) * (pc - p_atm)         # pressure at the leading edge
+    q = p0 - p_inf                                      # dynamic pressure
+    cp_up = (p[3:9] - p_inf) / q
+    cp_lo = (p[9:15] - p_inf) / q
+    # trapezium rule with Cp = 0 imposed at eta = 0 and eta = 1
+    xu, xl = np.r_[0, eta_up, 1], np.r_[0, eta_lo, 1]
+    int_up = trapezoid(np.r_[0, cp_up, 0], xu)
+    int_lo = trapezoid(np.r_[0, cp_lo, 0], xl)
+    cl = np.cos(np.radians(alpha_deg)) * (int_lo - int_up)
+    U = np.sqrt(2.0 * q / RHO_AIR) if q > 0 else np.nan
+    re = U * CHORD / NU
+    return dict(cl=cl, re=re, q=q, U=U, cp_up=cp_up, cp_lo=cp_lo)
+
+
+def vec(rec):
+    _, h13, h14s, h14c, up, lo = rec
+    return np.array([h13, h14s, h14c, *up, *lo], float)
+
+
+# ---------------------------------------------------------------- uncertainty
+def linearised_sigma(alpha, h0, key, sigma_h=SIGMA_H, step=1e-3):
+    """sigma_f = sqrt( sum_i (df/dh_i * sigma_h)^2 ), central differences."""
+    var = 0.0
+    for i in range(len(h0)):
+        d = np.zeros(len(h0)); d[i] = step
+        dfdh = (reduce_run(alpha, h0 + d)[key] - reduce_run(alpha, h0 - d)[key]) / (2 * step)
+        var += (dfdh * sigma_h) ** 2
+    return np.sqrt(var)
+
+
+def monte_carlo_sigma(alpha, h0, key, n=N_MC, sigma_h=SIGMA_H, seed=1):
+    rng = np.random.default_rng(seed)
+    out = np.empty(n)
+    for k in range(n):
+        out[k] = reduce_run(alpha, h0 + rng.normal(0.0, sigma_h, h0.size))[key]
+    return out.std(ddof=1)
+
+
+# ---------------------------------------------------------------- main
+if __name__ == "__main__":
+    print(f"{'run':<11}{'Cl':>8}{'sig_lin':>9}{'sig_MC':>9}{'diff %':>8}"
+          f"{'Re(x1e4)':>10}{'sig_Re %':>10}")
+    results = {}
+    for name, rec in DATA.items():
+        alpha, h0 = rec[0], vec(rec)
+        r = reduce_run(alpha, h0)
+        s_lin = linearised_sigma(alpha, h0, "cl")
+        s_mc = monte_carlo_sigma(alpha, h0, "cl")
+        s_re = linearised_sigma(alpha, h0, "re") if r["q"] > 0 else np.nan
+        results[name] = (alpha, r["cl"], s_lin, r["re"])
+        print(f"{name:<11}{r['cl']:8.3f}{s_lin:9.3f}{s_mc:9.3f}"
+              f"{100*(s_mc-s_lin)/s_lin:8.1f}{r['re']/1e4:10.2f}{100*s_re/r['re']:10.1f}")
+
+    # Share of Cl variance from each reading group (as in Figure 7a)
+    print("\nShare of Cl variance by reading group (%):")
+    print(f"{'run':<11}{'p0':>7}{'p_atm':>8}{'pc':>7}{'upper':>8}{'lower':>8}")
+    for name in ("alpha 5", "alpha 10", "alpha 18"):
+        rec = DATA[name]; alpha, h0 = rec[0], vec(rec)
+        J = np.array([(reduce_run(alpha, h0 + e)["cl"] - reduce_run(alpha, h0 - e)["cl"]) / 2e-3
+                      for e in np.eye(15) * 1e-3])
+        v = J ** 2; v = 100 * v / v.sum()
+        print(f"{name:<11}{v[1]:7.1f}{v[0]:8.1f}{v[2]:7.1f}{v[3:9].sum():8.1f}{v[9:].sum():8.1f}")
+
+    # Optional plot: Cl vs alpha with error bars and thin-aerofoil theory
+    try:
+        import matplotlib.pyplot as plt
+        sweep = [(a, cl, s) for n, (a, cl, s, _) in results.items() if n.startswith("alpha")]
+        a, cl, s = map(np.array, zip(*sweep))
+        plt.errorbar(a, cl, yerr=s, fmt="o-", capsize=3, label="Measured (+/-1 sigma)")
+        aa = np.linspace(0, 22.5, 50)
+        plt.plot(aa, 2 * np.pi * np.radians(aa), "k--", label=r"$2\pi\alpha$")
+        plt.xlabel("Angle of attack (deg)"); plt.ylabel("$C_l$"); plt.grid(alpha=.3); plt.legend()
+        plt.show()
+    except ImportError:
+        pass
